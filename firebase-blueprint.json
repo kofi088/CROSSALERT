@@ -1,0 +1,68 @@
+{
+  "entities": {
+    "UserProfile": {
+      "title": "UserProfile",
+      "description": "Registered CrossAlert user profile with immutable role selected during onboarding.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "description": "Firebase Authentication UID matching the document ID." },
+        "displayName": { "type": "string", "description": "User display name shown only to the account owner." },
+        "email": { "type": "string", "description": "Account email address isolated to the owner." },
+        "role": { "type": "string", "enum": ["pedestrian", "rider"], "description": "Immutable role selected at registration." },
+        "createdAt": { "type": "string", "format": "date-time", "description": "Server timestamp of profile creation (FieldValue.serverTimestamp())." },
+        "updatedAt": { "type": "string", "format": "date-time", "description": "Server timestamp of last profile update." }
+      },
+      "required": ["uid", "displayName", "email", "role", "createdAt"]
+    },
+    "CrossingRequest": {
+      "title": "CrossingRequest",
+      "description": "Temporary 90-second pedestrian crossing request shared with nearby active two-wheeler riders without exposing pedestrian identity.",
+      "type": "object",
+      "properties": {
+        "pedestrianUid": { "type": "string", "description": "UID of the pedestrian who created the request." },
+        "latitude": { "type": "number", "description": "WGS84 latitude (-90 to 90)." },
+        "longitude": { "type": "number", "description": "WGS84 longitude (-180 to 180)." },
+        "geohash": { "type": "string", "description": "Lowercase base32 geohash for bounded range queries." },
+        "statusGeohash": { "type": "string", "description": "Composite status prefix + geohash ('active_<geohash>' or 'cancelled_<geohash>') enabling single-field indexed rider queries." },
+        "accuracyMetres": { "type": "number", "description": "Reported GPS accuracy in metres (max 50m for prototype testing)." },
+        "status": { "type": "string", "enum": ["active", "cancelled"], "description": "Lifecycle status; expiry is evaluated via expiresAt." },
+        "createdAt": { "type": "string", "format": "date-time", "description": "Server timestamp of creation (FieldValue.serverTimestamp())." },
+        "expiresAt": { "type": "string", "format": "date-time", "description": "Timestamp 90 seconds after creation." },
+        "cancelledAt": { "type": "string", "format": "date-time", "description": "Optional server timestamp when cancelled by the pedestrian." }
+      },
+      "required": ["pedestrianUid", "latitude", "longitude", "geohash", "statusGeohash", "accuracyMetres", "status", "createdAt", "expiresAt"]
+    },
+    "AlertEvent": {
+      "title": "AlertEvent",
+      "description": "Recorded event created only when a participating rider device receives and displays an alert for a crossing request.",
+      "type": "object",
+      "properties": {
+        "requestId": { "type": "string", "description": "Document ID of the associated crossingRequests record." },
+        "riderUid": { "type": "string", "description": "UID of the rider whose device displayed the alert." },
+        "pedestrianUid": { "type": "string", "description": "Denormalized pedestrian UID for owner acknowledgement counts without exposing rider PII." },
+        "receivedAt": { "type": "string", "format": "date-time", "description": "Server timestamp when the alert event was recorded." },
+        "requestCreatedAt": { "type": "string", "format": "date-time", "description": "Optional server timestamp copied from crossingRequest.createdAt for delivery delay measurement." },
+        "approximateDistanceMetres": { "type": "number", "description": "Haversine distance in metres between rider and crossing request when alerted." },
+        "gpsAccuracyMetres": { "type": "number", "description": "Optional rider GPS accuracy in metres when the alert fired." },
+        "headingAvailable": { "type": "boolean", "description": "Whether valid GPS movement heading was available." },
+        "alertType": { "type": "string", "enum": ["visual", "voice_visual", "vibration_visual", "full"], "description": "Alert modalities delivered on the rider device." },
+        "falseAlert": { "type": "boolean", "description": "Optional manual false alert flag recorded by the rider for prototype testing." }
+      },
+      "required": ["requestId", "riderUid", "pedestrianUid", "receivedAt", "approximateDistanceMetres", "headingAvailable", "alertType"]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/UserProfile" },
+      "description": "Private user profile documents strictly scoped to the authenticated owner."
+    },
+    "/crossingRequests/{requestId}": {
+      "schema": { "$ref": "#/entities/CrossingRequest" },
+      "description": "Active and cancelled crossing requests created by pedestrians and queried via geohash ranges by riders."
+    },
+    "/alertEvents/{eventId}": {
+      "schema": { "$ref": "#/entities/AlertEvent" },
+      "description": "Rider alert acknowledgement events readable by the owning rider or the corresponding pedestrian."
+    }
+  }
+}

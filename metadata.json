@@ -1,0 +1,6 @@
+{
+  "name": "CrossAlert",
+  "description": "Smartphone-based crossing alert system for two-wheeler riders and pedestrians by Team CYBERPUNKS.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

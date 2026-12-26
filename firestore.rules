@@ -1,0 +1,206 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // Global default-deny safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // --- GLOBAL HARDENED HELPERS ---
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function userDocExists() {
+      return exists(/databases/$(database)/documents/users/$(request.auth.uid));
+    }
+
+    function getUserRole() {
+      return get(/databases/$(database)/documents/users/$(request.auth.uid)).data.role;
+    }
+
+    function isPedestrian() {
+      return isSignedIn() && userDocExists() && getUserRole() == 'pedestrian';
+    }
+
+    function isRider() {
+      return isSignedIn() && userDocExists() && getUserRole() == 'rider';
+    }
+
+    function isPastOrPresentTimestamp(ts) {
+      return ts is timestamp && ts <= request.time;
+    }
+
+    // --- VALIDATION BLUEPRINTS ---
+    function isValidUserProfile(data) {
+      return data.uid is string && data.uid.size() >= 1 && data.uid.size() <= 128 &&
+             data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 100 &&
+             data.email is string && data.email.size() <= 200 &&
+             data.role in ['pedestrian', 'rider'] &&
+             data.createdAt is timestamp &&
+             (!('updatedAt' in data) || isPastOrPresentTimestamp(data.updatedAt));
+    }
+
+    function isValidCrossingRequest(data) {
+      return data.pedestrianUid is string && data.pedestrianUid.size() >= 1 && data.pedestrianUid.size() <= 128 &&
+             data.latitude is number && data.latitude >= -90.0 && data.latitude <= 90.0 &&
+             data.longitude is number && data.longitude >= -180.0 && data.longitude <= 180.0 &&
+             data.geohash is string && data.geohash.size() >= 1 && data.geohash.size() <= 12 &&
+             data.geohash.matches('^[0-9bcdefghjkmnpqrstuvwxyz]+$') &&
+             data.statusGeohash is string &&
+             data.statusGeohash == data.status + '_' + data.geohash &&
+             data.accuracyMetres is number && data.accuracyMetres >= 0.0 && data.accuracyMetres <= 50.0 &&
+             data.status in ['active', 'cancelled'] &&
+             data.createdAt is timestamp &&
+             data.expiresAt is timestamp &&
+             (!('cancelledAt' in data) || isPastOrPresentTimestamp(data.cancelledAt));
+    }
+
+    function isValidAlertEvent(data) {
+      return data.requestId is string && isValidId(data.requestId) &&
+             data.riderUid is string && data.riderUid.size() >= 1 && data.riderUid.size() <= 128 &&
+             data.pedestrianUid is string && data.pedestrianUid.size() >= 1 && data.pedestrianUid.size() <= 128 &&
+             data.receivedAt is timestamp &&
+             data.approximateDistanceMetres is number &&
+             data.approximateDistanceMetres >= 0.0 &&
+             data.approximateDistanceMetres <= 5000.0 &&
+             data.headingAvailable is bool &&
+             data.alertType in ['visual', 'voice_visual', 'vibration_visual', 'full'] &&
+             (!('falseAlert' in data) || data.falseAlert is bool) &&
+             (!('gpsAccuracyMetres' in data) || (data.gpsAccuracyMetres is number && data.gpsAccuracyMetres >= 0.0 && data.gpsAccuracyMetres <= 500.0)) &&
+             (!('requestCreatedAt' in data) || isPastOrPresentTimestamp(data.requestCreatedAt));
+    }
+
+    // --- COLLECTION 1: users ---
+    match /users/{userId} {
+      // Strictly private: only the authenticated owner can read or delete their profile.
+      allow get: if isSignedIn() && isValidId(userId) && request.auth.uid == userId;
+      allow list: if false;
+
+      allow create: if isSignedIn() &&
+                       isValidId(userId) &&
+                       request.auth.uid == userId &&
+                       incoming().uid == request.auth.uid &&
+                       incoming().keys().hasAll(['uid', 'displayName', 'email', 'role', 'createdAt']) &&
+                       incoming().keys().hasOnly(['uid', 'displayName', 'email', 'role', 'createdAt', 'updatedAt']) &&
+                       isPastOrPresentTimestamp(incoming().createdAt) &&
+                       isValidUserProfile(incoming());
+
+      // Role, uid, and createdAt are strictly immutable on normal updates.
+      allow update: if isSignedIn() &&
+                       isValidId(userId) &&
+                       isValidUserProfile(incoming()) &&
+                       request.auth.uid == userId &&
+                       incoming().uid == existing().uid &&
+                       incoming().role == existing().role &&
+                       incoming().createdAt == existing().createdAt &&
+                       incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'email', 'updatedAt']);
+
+      allow delete: if isSignedIn() && isValidId(userId) && request.auth.uid == userId;
+    }
+
+    // --- COLLECTION 2: crossingRequests ---
+    match /crossingRequests/{requestId} {
+      // Owners can read their own requests; rider-role users can read active requests.
+      allow get: if isSignedIn() &&
+                    isValidId(requestId) &&
+                    (existing().pedestrianUid == request.auth.uid ||
+                     (isRider() && existing().status == 'active'));
+
+      // Client queries must include whereEqualTo("pedestrianUid", uid)
+      // OR a bounded range on statusGeohash strictly within ['active_', 'active`').
+      allow list: if isSignedIn() &&
+                     (existing().pedestrianUid == request.auth.uid ||
+                      (isRider() &&
+                       existing().statusGeohash >= 'active_' &&
+                       existing().statusGeohash < 'active`'));
+
+      // Only pedestrian-role users may create active crossing requests.
+      allow create: if isSignedIn() &&
+                       isValidId(requestId) &&
+                       isValidCrossingRequest(incoming()) &&
+                       incoming().pedestrianUid == request.auth.uid &&
+                       incoming().status == 'active' &&
+                       incoming().statusGeohash == 'active_' + incoming().geohash &&
+                       incoming().keys().hasAll(['pedestrianUid', 'latitude', 'longitude', 'geohash', 'statusGeohash', 'accuracyMetres', 'status', 'createdAt', 'expiresAt']) &&
+                       incoming().keys().hasOnly(['pedestrianUid', 'latitude', 'longitude', 'geohash', 'statusGeohash', 'accuracyMetres', 'status', 'createdAt', 'expiresAt']) &&
+                       isPastOrPresentTimestamp(incoming().createdAt) &&
+                       incoming().expiresAt > request.time - duration.value(60, 's') &&
+                       incoming().expiresAt <= request.time + duration.value(180, 's') &&
+                       isPedestrian();
+
+      // Only the owning pedestrian may cancel an active request; cancelled is terminal.
+      allow update: if isSignedIn() &&
+                       isValidId(requestId) &&
+                       isValidCrossingRequest(incoming()) &&
+                       existing().pedestrianUid == request.auth.uid &&
+                       existing().status == 'active' &&
+                       incoming().status == 'cancelled' &&
+                       incoming().statusGeohash == 'cancelled_' + existing().geohash &&
+                       incoming().pedestrianUid == existing().pedestrianUid &&
+                       incoming().geohash == existing().geohash &&
+                       incoming().createdAt == existing().createdAt &&
+                       incoming().expiresAt == existing().expiresAt &&
+                       incoming().diff(existing()).affectedKeys().hasOnly(['status', 'statusGeohash', 'cancelledAt']);
+
+      // Pedestrians may delete their own request records for privacy cleanup.
+      allow delete: if isSignedIn() &&
+                       isValidId(requestId) &&
+                       existing().pedestrianUid == request.auth.uid;
+    }
+
+    // --- COLLECTION 3: alertEvents ---
+    match /alertEvents/{eventId} {
+      // Riders see their own alerts; pedestrians see acknowledgement events linked to their requests.
+      allow get: if isSignedIn() &&
+                    isValidId(eventId) &&
+                    (existing().riderUid == request.auth.uid ||
+                     existing().pedestrianUid == request.auth.uid);
+
+      // Client queries must filter by riderUid == uid OR pedestrianUid == uid.
+      allow list: if isSignedIn() &&
+                     (existing().riderUid == request.auth.uid ||
+                      existing().pedestrianUid == request.auth.uid);
+
+      // Only rider-role users may record their own alert event for an existing crossing request.
+      allow create: if isSignedIn() &&
+                       isValidId(eventId) &&
+                       isValidAlertEvent(incoming()) &&
+                       incoming().riderUid == request.auth.uid &&
+                       incoming().keys().hasAll(['requestId', 'riderUid', 'pedestrianUid', 'receivedAt', 'approximateDistanceMetres', 'headingAvailable', 'alertType']) &&
+                       incoming().keys().hasOnly(['requestId', 'riderUid', 'pedestrianUid', 'receivedAt', 'requestCreatedAt', 'approximateDistanceMetres', 'gpsAccuracyMetres', 'headingAvailable', 'alertType', 'falseAlert']) &&
+                       isPastOrPresentTimestamp(incoming().receivedAt) &&
+                       isRider() &&
+                       exists(/databases/$(database)/documents/crossingRequests/$(incoming().requestId)) &&
+                       incoming().pedestrianUid == get(/databases/$(database)/documents/crossingRequests/$(incoming().requestId)).data.pedestrianUid;
+
+      // Only the owning rider may flag or unflag a falseAlert observation.
+      allow update: if isSignedIn() &&
+                       isValidId(eventId) &&
+                       isValidAlertEvent(incoming()) &&
+                       existing().riderUid == request.auth.uid &&
+                       incoming().riderUid == existing().riderUid &&
+                       incoming().requestId == existing().requestId &&
+                       incoming().pedestrianUid == existing().pedestrianUid &&
+                       incoming().receivedAt == existing().receivedAt &&
+                       incoming().diff(existing()).affectedKeys().hasOnly(['falseAlert']);
+
+      allow delete: if isSignedIn() &&
+                       isValidId(eventId) &&
+                       existing().riderUid == request.auth.uid;
+    }
+  }
+}
